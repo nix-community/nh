@@ -2,18 +2,22 @@ use std::{
   collections::{BTreeMap, HashMap},
   fmt,
   io::{self, ErrorKind},
+  os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
   sync::LazyLock,
   time::SystemTime,
 };
 
 use misstep::{OptionExt, Result, ResultExt, bail, report};
-use nh_core::command::{Command, CommandKind, ElevationStrategy, NixCommand};
+use nh_core::{
+  command::{Command, CommandKind, ElevationStrategy, NixCommand},
+  util::{NixVariant, get_nix_variant},
+};
 use nh_static::{EnvVars, paths};
 use nix::{
   errno::Errno,
   fcntl::AtFlags,
-  unistd::{AccessFlags, faccessat},
+  unistd::{AccessFlags, Uid, access, faccessat},
 };
 use regex::Regex;
 use tracing::{Level, debug, info, instrument, span, warn};
@@ -37,6 +41,15 @@ static GENERATION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 static RESULT_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| {
   #[allow(clippy::expect_used)]
   Regex::new(r"^result(-.*)?$").expect("Failed to compile result link regex")
+});
+
+static LIX_BUILD_DIR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+  // Lix 2.93 used nix-build-<name>-<counter>; 2.94 switched to base32.
+  #[allow(clippy::expect_used)]
+  Regex::new(
+    r"\A(?:[0-7][0123456789abcdfghijklmnpqrsvwxyz]{25}|nix-build-.+-[0-9]+)\z",
+  )
+  .expect("Failed to compile Lix build directory regex")
 });
 
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +98,7 @@ pub struct CleanOptions {
   pub no_gc:             bool,
   pub no_profiles:       bool,
   pub no_gcroots:        bool,
+  pub no_builds:         bool,
   pub no_direnv:         bool,
   pub optimise:          bool,
   pub max:               Option<String>,
@@ -223,6 +237,12 @@ impl CleanTarget {
         }
       },
     }
+
+    let build_dirs = if !is_profile_clean && !options.no_builds {
+      retained_build_dirs(options.keep_since.into(), uid)?
+    } else {
+      Vec::new()
+    };
 
     // Use mutation to raise errors as they come
     let mut profiles_tagged = ProfilesTagged::new();
@@ -379,6 +399,9 @@ impl CleanTarget {
     if options.no_direnv {
       println!("Skipping all direnv gcroots");
     }
+    if options.no_builds {
+      println!("Skipping retained build directories");
+    }
     println!();
     println!("legend:");
     println!(
@@ -425,6 +448,23 @@ impl CleanTarget {
       }
       println!();
     }
+    if !build_dirs.is_empty() {
+      println!(
+        "{}",
+        Paint::new("retained build directories")
+          .fg(Color::Blue)
+          .bold()
+      );
+      for (path, tbr) in &build_dirs {
+        let status = if *tbr {
+          Paint::new("DEL").fg(Color::Red)
+        } else {
+          Paint::new("OK ").fg(Color::Green)
+        };
+        println!("- {} {}", status, path.display());
+      }
+      println!();
+    }
     for (profile, generations_tagged) in &profiles_tagged {
       println!(
         "{}",
@@ -456,6 +496,12 @@ impl CleanTarget {
     }
 
     if !options.dry {
+      for (path, tbr) in &build_dirs {
+        if *tbr {
+          remove_build_dir_nofail(path);
+        }
+      }
+
       for gcroot in &gcroots_tagged {
         if gcroot.tbr {
           remove_path_nofail(gcroot_path_to_remove(gcroot));
@@ -720,6 +766,170 @@ fn gcroot_path_to_remove(gcroot: &GcRootTagged) -> &Path {
   &gcroot.src
 }
 
+fn retained_build_dirs(
+  keep_since: std::time::Duration,
+  uid: Uid,
+) -> Result<Vec<(PathBuf, ToBeRemoved)>> {
+  let variant = get_nix_variant();
+  if *variant != NixVariant::Lix {
+    return cleanable_build_dirs(
+      Path::new("/nix/var/nix/builds"),
+      keep_since,
+      uid,
+      variant,
+    );
+  }
+
+  match lix_build_dir(uid) {
+    Ok(Some(dir)) => cleanable_build_dirs(&dir, keep_since, uid, variant),
+    Ok(None) => Ok(Vec::new()),
+    Err(err) => {
+      warn!("Skipping retained Lix build directories: {err}");
+      Ok(Vec::new())
+    },
+  }
+}
+
+fn lix_build_dir(uid: Uid) -> Result<Option<PathBuf>> {
+  let (binary, args, _) = NixCommand::raw()
+    .args([
+      "--extra-experimental-features",
+      "nix-command",
+      "config",
+      "show",
+      "build-dir",
+    ])
+    .into_parts();
+  let mut command = std::process::Command::new(binary);
+  command.args(args);
+  if uid.is_root() {
+    // Self-elevation forwards the caller's Nix configuration. Only system
+    // configuration may choose where root recursively removes builds.
+    command
+      .env_remove(EnvVars::NIX_CONFIG)
+      .env_remove("NIX_CONF_DIR")
+      .env_remove("NIX_STATE_DIR")
+      .env(EnvVars::NIX_USER_CONF_FILES, "/dev/null");
+  }
+  let output = command
+    .output()
+    .context("Running nix config show build-dir")?;
+  if !output.status.success() {
+    bail!(
+      "nix config show build-dir failed: {}",
+      String::from_utf8_lossy(&output.stderr).trim()
+    );
+  }
+  let value =
+    String::from_utf8(output.stdout).context("Reading Lix build-dir")?;
+  let dir = Path::new(value.trim_end_matches('\n'));
+  if !dir.is_absolute() {
+    bail!("Lix build-dir is not an absolute path: {}", dir.display());
+  }
+  let dir = match dir.canonicalize() {
+    Ok(dir) => dir,
+    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+    Err(err) => {
+      return Err(
+        report!(err)
+          .context(format_args!("Opening Lix build-dir {}", dir.display())),
+      );
+    },
+  };
+  let metadata = dir.metadata().context("Reading Lix build-dir metadata")?;
+  if dir.parent().is_none()
+    || !metadata.is_dir()
+    || metadata.mode() & 0o002 != 0
+  {
+    bail!("Unsafe Lix build-dir: {}", dir.display());
+  }
+  // Removing an entry requires write and search access to its parent, even
+  // when Lix has transferred ownership of the retained build to this user.
+  access(
+    &dir,
+    AccessFlags::R_OK | AccessFlags::W_OK | AccessFlags::X_OK,
+  )
+  .with_context(|| {
+    format!("No read, write, or search access to {}", dir.display())
+  })?;
+  Ok(Some(dir))
+}
+
+#[instrument(err, level = "debug")]
+fn cleanable_build_dirs(
+  dir: &Path,
+  keep_since: std::time::Duration,
+  uid: Uid,
+  variant: &NixVariant,
+) -> Result<Vec<(PathBuf, ToBeRemoved)>> {
+  let entries = match dir.read_dir() {
+    Ok(entries) => entries,
+    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(err) => {
+      return Err(report!(err).context("Reading retained build directories"));
+    },
+  };
+  let now = SystemTime::now();
+  let mut paths = Vec::new();
+  for entry in entries {
+    let entry = entry.context("Reading build directory entry")?;
+    let name = entry.file_name();
+    let matches = if *variant == NixVariant::Lix {
+      name
+        .to_str()
+        .is_some_and(|name| LIX_BUILD_DIR_REGEX.is_match(name))
+    } else {
+      name.as_encoded_bytes().starts_with(b"nix-")
+    };
+    if !matches {
+      continue;
+    }
+    let path = entry.path();
+    let metadata = match path.symlink_metadata() {
+      Ok(metadata) => metadata,
+      Err(err) if err.kind() == ErrorKind::NotFound => continue,
+      Err(err) => {
+        return Err(report!(err).context(format_args!(
+          "Reading build directory metadata for {}",
+          path.display()
+        )));
+      },
+    };
+    // Active builds are private (Lix may allow group traversal). Retention
+    // changes the outer directory to 0755 after the build has stopped.
+    if !metadata.is_dir()
+      || metadata.mode() & 0o7777 != 0o755
+      || (!uid.is_root() && metadata.uid() != uid.as_raw())
+    {
+      debug!(?path, "Not a retained build owned by this user, skipping");
+      continue;
+    }
+    let tbr = match now.duration_since(
+      metadata
+        .modified()
+        .context("Reading build directory modified time")?,
+    ) {
+      Err(err) => {
+        warn!(?err, ?now, ?path, "Failed to compare time!");
+        false
+      },
+      Ok(age) => age > keep_since,
+    };
+    debug!(?path, tbr, "Tagged retained build directory");
+    paths.push((path, tbr));
+  }
+  Ok(paths)
+}
+
+fn remove_build_dir_nofail(path: &Path) {
+  info!("Removing {}", path.to_string_lossy());
+  if let Err(err) = std::fs::remove_dir_all(path)
+    && err.kind() != ErrorKind::NotFound
+  {
+    warn!(?path, ?err, "Failed to remove build directory");
+  }
+}
+
 fn remove_path_nofail(path: &Path) {
   info!("Removing {}", path.to_string_lossy());
   if let Err(err) = std::fs::remove_file(path) {
@@ -733,6 +943,116 @@ mod tests {
   use std::{fs, os::unix::fs::symlink, time::Duration};
 
   use super::*;
+
+  #[test]
+  fn build_cleanup_selects_only_old_retained_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, mode, old) in [
+      ("nix-retained", 0o755, true),
+      ("nix-active", 0o700, true),
+      ("nix-recent", 0o755, false),
+      ("nix-future", 0o755, false),
+      ("unrelated", 0o755, true),
+    ] {
+      let path = dir.path().join(name);
+      fs::create_dir(&path).expect("build directory");
+      fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+        .expect("permissions");
+      if old {
+        fs::File::open(&path)
+          .expect("open directory")
+          .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+          .expect("set build age");
+      }
+    }
+    fs::File::open(dir.path().join("nix-future"))
+      .expect("open future build")
+      .set_times(
+        fs::FileTimes::new()
+          .set_modified(SystemTime::now() + Duration::from_secs(86400)),
+      )
+      .expect("set future build age");
+    let outside = tempfile::tempdir().expect("outside directory");
+    symlink(outside.path(), dir.path().join("nix-symlink")).expect("symlink");
+    fs::write(dir.path().join("nix-file"), "keep").expect("regular file");
+
+    let uid = nix::unistd::Uid::effective();
+    let selected = cleanable_build_dirs(
+      dir.path(),
+      Duration::from_secs(3600),
+      uid,
+      &NixVariant::Nix,
+    )
+    .expect("select retained builds");
+    let selected: HashMap<_, _> = selected.into_iter().collect();
+    assert_eq!(
+      selected,
+      HashMap::from([
+        (dir.path().join("nix-retained"), true),
+        (dir.path().join("nix-recent"), false),
+        (dir.path().join("nix-future"), false),
+      ])
+    );
+    let other_uid = nix::unistd::Uid::from_raw(uid.as_raw() + 1);
+    assert!(
+      cleanable_build_dirs(
+        dir.path(),
+        Duration::ZERO,
+        other_uid,
+        &NixVariant::Nix
+      )
+      .expect("select another user's builds")
+      .is_empty()
+    );
+  }
+
+  #[test]
+  fn lix_build_cleanup_recognizes_retained_builds_without_selecting_active_builds()
+   {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let retained = "4cx1nsg3qab3jxck5wllqyrdvl";
+    let legacy = "nix-build-failing-example-0";
+    for (name, mode) in [
+      (retained, 0o755),
+      (legacy, 0o755),
+      ("5cx1nsg3qab3jxck5wllqyrdvl", 0o710),
+      ("6cx1nsg3qab3jxck5wllqyrdve", 0o755),
+      ("nix-retained", 0o755),
+    ] {
+      let path = dir.path().join(name);
+      fs::create_dir(&path).expect("build directory");
+      fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+        .expect("permissions");
+      fs::File::open(path)
+        .expect("open directory")
+        .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+        .expect("set build age");
+    }
+    symlink(
+      dir.path().join(retained),
+      dir.path().join("7cx1nsg3qab3jxck5wllqyrdvl"),
+    )
+    .expect("symlink");
+
+    let selected = cleanable_build_dirs(
+      dir.path(),
+      Duration::from_secs(3600),
+      Uid::effective(),
+      &NixVariant::Lix,
+    )
+    .expect("select retained Lix builds");
+    assert_eq!(
+      HashMap::from_iter(selected),
+      HashMap::from([
+        (dir.path().join(retained), true),
+        (dir.path().join(legacy), true),
+      ])
+    );
+  }
 
   #[test]
   fn cleaning_rolled_back_profile_requires_opt_in_to_delete_selected() {
