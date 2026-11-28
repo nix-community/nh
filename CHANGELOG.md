@@ -16,6 +16,10 @@ functionality, under the "Removed" section.
 
 ## Unreleased
 
+## 4.5.2
+
+### Fixed
+
 - Build progress rendered by rom now draws its live graph inside multiplexers
   such as tmux, instead of only appending log lines there.
 
