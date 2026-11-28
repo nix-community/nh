@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "nh"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "caress",
  "misstep",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "nh-clean"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "humantime",
  "misstep",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "nh-cli"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "humantime",
  "nh-core",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "nh-core"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "flub",
  "indicatif",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "nh-darwin"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "misstep",
  "nh-core",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "nh-diff"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "dix",
  "misstep",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "nh-home"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "misstep",
  "nh-core",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "nh-installable"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "misstep",
  "nh-static",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "nh-nixos"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "jiff",
  "misstep",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "nh-remote"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "dix",
  "inquire",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "nh-search"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "elasticsearch-dsl",
  "inquire",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "nh-static"
-version = "4.5.1"
+version = "4.5.2"
 
 [[package]]
 name = "nix"
@@ -2944,7 +2944,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "caress",
  "nh-cli",
