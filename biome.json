@@ -1,0 +1,5 @@
+{
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": { "includes": ["**/*.yaml", "**/*.yml"] },
+  "formatter": { "useEditorconfig": true }
+}

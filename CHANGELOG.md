@@ -64,7 +64,6 @@ functionality, under the "Removed" section.
   target generation before changing the selected system profile.
 - Generation discovery now accepts only exact `<profile>-<number>-link` entries;
   similarly named profiles no longer leak into `nh os info` or rollback.
-
 - `nh os switch`/`nh os boot` now accept `--continue-on-activation-failure`
   (`NH_CONTINUE_ON_ACTIVATION_FAILURE`). During a switch, activation runs before
   the new generation is added to the bootloader; a failed activation previously
@@ -165,7 +164,6 @@ or `TRUE` are rejected.
   stale package versions after search.nixos.org moved on
   ([#813](https://github.com/nix-community/nh/issues/813)). The bundled version
   is still used if discovery fails.
-
 - NixOS activation now runs in a transient systemd service when systemd is
   available, so switching the system does not terminate its own session. This
   requires systemd 261. Activation still runs directly on systems without
@@ -195,11 +193,9 @@ or `TRUE` are rejected.
     expire under the normal `--keep` and `--keep-since` limits. This can leave
     the profile symlink dangling; without the flag, the selected generation is
     kept.
-
 - `nh darwin switch` now invokes the built configuration's `activate` script
   directly instead of requiring `darwin-rebuild` in the target system
   ([#801](https://github.com/nix-community/nh/pull/801)).
-
 - Image variant discovery for Nix files now escapes backslashes, double quotes,
   and `${` in file paths before generating Nix source
   ([#785](https://github.com/nix-community/nh/pull/785)).
