@@ -16,6 +16,11 @@ functionality, under the "Removed" section.
 
 ## Unreleased
 
+### Fixed
+
+- Preserve bootloader entries for all specialisations when running `nh os boot`
+  or `nh os switch` with a selected specialisation.
+
 ## 4.5.2
 
 ### Fixed
