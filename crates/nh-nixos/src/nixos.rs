@@ -293,7 +293,10 @@ pub fn run_activation_commands(activation: &NixosActivation) -> Result<()> {
       .context("Failed to set system profile")?;
 
     let mut cmd = activation_command(
-      &activation.switch_to_configuration,
+      &activation
+        .system
+        .join("bin")
+        .join("switch-to-configuration"),
       "boot",
       activation.systemd_run,
     )
