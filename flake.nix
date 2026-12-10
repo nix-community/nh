@@ -48,7 +48,8 @@
           runtimeInputs = [
             pkgs.nixfmt
             pkgs.taplo
-            pkgs.deno
+            pkgs.rumdl
+            pkgs.biome
             pkgs.fd
           ];
 
@@ -59,8 +60,11 @@
             # Format TOML with Taplo
             fd "$@" -t f -e toml -x taplo fmt '{}'
 
-            # Format Markdown with Deno
-            fd "$@" -t f -e md -x deno fmt -q '{}'
+            # Format Markdown with rumdl
+            fd "$@" -H -t f -e md -x rumdl fmt -q '{}'
+
+            # Format YAML with Biome
+            fd "$@" -H -t f -e yaml -e yml -x biome format --write '{}'
           '';
         }
       );

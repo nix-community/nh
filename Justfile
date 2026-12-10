@@ -1,7 +1,7 @@
 #! /usr/bin/env -S just --justfile
 
 # Recipes to check correctness
-check: cargo-check clippy-check fmt-check taplo-check deno-check
+check: cargo-check clippy-check fmt-check taplo-check rumdl-check biome-check
 cargo-check:
     RUSTFLAGS="-Dwarnings" cargo check
 
@@ -14,11 +14,14 @@ fmt-check:
 taplo-check:
     taplo fmt --check
 
-deno-check:
-    deno fmt --check
+rumdl-check:
+    rumdl check .
+
+biome-check:
+    biome format
 
 # Automatic fixup recipes
-fix: cargo-fix clippy-fix fmt-fix taplo-fmt deno-fmt
+fix: cargo-fix clippy-fix fmt-fix taplo-fmt rumdl-fmt biome-fmt
 cargo-fix:
     cargo fix --allow-dirty
 
@@ -31,8 +34,11 @@ fmt-fix:
 taplo-fmt:
     taplo fmt
 
-deno-fmt:
-    deno fmt .
+rumdl-fmt:
+    rumdl fmt .
+
+biome-fmt:
+    biome format --write
 
 test:
     cargo nextest run
