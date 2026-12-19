@@ -831,7 +831,16 @@ fn lix_build_dir() -> Result<Option<PathBuf>> {
   }
   let value =
     String::from_utf8(output.stdout).context("Reading Lix build-dir")?;
-  let dir = Path::new(value.trim_end_matches('\n'));
+  resolve_lix_build_dir(&value)
+}
+
+fn resolve_lix_build_dir(output: &str) -> Result<Option<PathBuf>> {
+  let value = output.strip_suffix('\n').unwrap_or(output);
+  if value.is_empty() {
+    // Legacy Lix fallback directories lack a reliable retention marker.
+    return Ok(None);
+  }
+  let dir = Path::new(value);
   if !dir.is_absolute() {
     bail!("Lix build-dir is not an absolute path: {}", dir.display());
   }
@@ -1021,6 +1030,44 @@ mod tests {
   use std::{fs, os::unix::fs::symlink, time::Duration};
 
   use super::*;
+
+  #[test]
+  fn empty_lix_build_dir_is_skipped() {
+    for output in ["", "\n"] {
+      assert!(resolve_lix_build_dir(output).unwrap().is_none());
+    }
+  }
+
+  #[test]
+  fn configured_lix_build_dir_is_resolved() {
+    let build_root = tempfile::tempdir().expect("tempdir");
+    let output = format!("{}\n", build_root.path().display());
+    let resolved =
+      resolve_lix_build_dir(&output).expect("resolve build directory");
+    assert_eq!(resolved, Some(build_root.path().canonicalize().unwrap()));
+  }
+
+  #[test]
+  fn unsafe_lix_build_dirs_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shared = tempfile::tempdir().expect("tempdir");
+    fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o1777))
+      .expect("make shared temporary directory");
+    assert!(resolve_lix_build_dir(shared.path().to_str().unwrap()).is_err());
+    assert!(resolve_lix_build_dir("relative").is_err());
+  }
+
+  #[test]
+  fn missing_lix_build_dir_is_skipped() {
+    let shared = tempfile::tempdir().expect("tempdir");
+    let missing = shared.path().join("missing");
+    assert!(
+      resolve_lix_build_dir(missing.to_str().unwrap())
+        .expect("missing root is skipped")
+        .is_none()
+    );
+  }
 
   #[test]
   fn build_cleanup_skips_unreadable_root() {
