@@ -1,6 +1,8 @@
 use std::{
   collections::{BTreeMap, HashMap},
+  ffi::OsStr,
   fmt,
+  fs::Metadata,
   io::{self, ErrorKind},
   os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
@@ -44,12 +46,15 @@ static RESULT_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static LIX_BUILD_DIR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-  // Lix 2.93 used nix-build-<name>-<counter>; 2.94 switched to base32.
   #[allow(clippy::expect_used)]
-  Regex::new(
-    r"\A(?:[0-7][0123456789abcdfghijklmnpqrsvwxyz]{25}|nix-build-.+-[0-9]+)\z",
-  )
-  .expect("Failed to compile Lix build directory regex")
+  Regex::new(r"\A[0-7][0123456789abcdfghijklmnpqrsvwxyz]{25}\z")
+    .expect("Failed to compile Lix build directory regex")
+});
+
+static NIX_BUILD_DIR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+  #[allow(clippy::expect_used)]
+  Regex::new(r"\Anix-[0-9]+-[0-9]+\z")
+    .expect("Failed to compile Nix build directory regex")
 });
 
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,6 +74,12 @@ struct GcRootTagged {
   src: PathBuf,
   dst: PathBuf,
   tbr: ToBeRemoved,
+}
+
+struct RetainedBuild {
+  path:     PathBuf,
+  metadata: Metadata,
+  tbr:      ToBeRemoved,
 }
 
 /// Filter paths to only include existing directories, logging warnings for
@@ -455,13 +466,13 @@ impl CleanTarget {
           .fg(Color::Blue)
           .bold()
       );
-      for (path, tbr) in &build_dirs {
-        let status = if *tbr {
+      for build in &build_dirs {
+        let status = if build.tbr {
           Paint::new("DEL").fg(Color::Red)
         } else {
           Paint::new("OK ").fg(Color::Green)
         };
-        println!("- {} {}", status, path.display());
+        println!("- {} {}", status, build.path.display());
       }
       println!();
     }
@@ -496,9 +507,9 @@ impl CleanTarget {
     }
 
     if !options.dry {
-      for (path, tbr) in &build_dirs {
-        if *tbr {
-          remove_build_dir_nofail(path);
+      for build in &build_dirs {
+        if build.tbr {
+          remove_build_dir_nofail(build, get_nix_variant());
         }
       }
 
@@ -769,19 +780,21 @@ fn gcroot_path_to_remove(gcroot: &GcRootTagged) -> &Path {
 fn retained_build_dirs(
   keep_since: std::time::Duration,
   uid: Uid,
-) -> Result<Vec<(PathBuf, ToBeRemoved)>> {
+) -> Result<Vec<RetainedBuild>> {
+  if !uid.is_root() {
+    return Ok(Vec::new());
+  }
   let variant = get_nix_variant();
   if *variant != NixVariant::Lix {
     return cleanable_build_dirs(
       Path::new("/nix/var/nix/builds"),
       keep_since,
-      uid,
       variant,
     );
   }
 
-  match lix_build_dir(uid) {
-    Ok(Some(dir)) => cleanable_build_dirs(&dir, keep_since, uid, variant),
+  match lix_build_dir() {
+    Ok(Some(dir)) => cleanable_build_dirs(&dir, keep_since, variant),
     Ok(None) => Ok(Vec::new()),
     Err(err) => {
       warn!("Skipping retained Lix build directories: {err}");
@@ -790,7 +803,7 @@ fn retained_build_dirs(
   }
 }
 
-fn lix_build_dir(uid: Uid) -> Result<Option<PathBuf>> {
+fn lix_build_dir() -> Result<Option<PathBuf>> {
   let (binary, args, _) = NixCommand::raw()
     .args([
       "--extra-experimental-features",
@@ -800,18 +813,14 @@ fn lix_build_dir(uid: Uid) -> Result<Option<PathBuf>> {
       "build-dir",
     ])
     .into_parts();
-  let mut command = std::process::Command::new(binary);
-  command.args(args);
-  if uid.is_root() {
-    // Self-elevation forwards the caller's Nix configuration. Only system
-    // configuration may choose where root recursively removes builds.
-    command
-      .env_remove(EnvVars::NIX_CONFIG)
-      .env_remove("NIX_CONF_DIR")
-      .env_remove("NIX_STATE_DIR")
-      .env(EnvVars::NIX_USER_CONF_FILES, "/dev/null");
-  }
-  let output = command
+  // Self-elevation forwards the caller's Nix configuration. Only system
+  // configuration may choose where root recursively removes builds.
+  let output = std::process::Command::new(binary)
+    .args(args)
+    .env_remove(EnvVars::NIX_CONFIG)
+    .env_remove("NIX_CONF_DIR")
+    .env_remove("NIX_STATE_DIR")
+    .env(EnvVars::NIX_USER_CONF_FILES, "/dev/null")
     .output()
     .context("Running nix config show build-dir")?;
   if !output.status.success() {
@@ -839,19 +848,10 @@ fn lix_build_dir(uid: Uid) -> Result<Option<PathBuf>> {
   let metadata = dir.metadata().context("Reading Lix build-dir metadata")?;
   if dir.parent().is_none()
     || !metadata.is_dir()
-    || metadata.mode() & 0o002 != 0
+    || metadata.mode() & 0o022 != 0
   {
     bail!("Unsafe Lix build-dir: {}", dir.display());
   }
-  // Removing an entry requires write and search access to its parent, even
-  // when Lix has transferred ownership of the retained build to this user.
-  access(
-    &dir,
-    AccessFlags::R_OK | AccessFlags::W_OK | AccessFlags::X_OK,
-  )
-  .with_context(|| {
-    format!("No read, write, or search access to {}", dir.display())
-  })?;
   Ok(Some(dir))
 }
 
@@ -859,51 +859,49 @@ fn lix_build_dir(uid: Uid) -> Result<Option<PathBuf>> {
 fn cleanable_build_dirs(
   dir: &Path,
   keep_since: std::time::Duration,
-  uid: Uid,
   variant: &NixVariant,
-) -> Result<Vec<(PathBuf, ToBeRemoved)>> {
-  let entries = match dir.read_dir() {
+) -> Result<Vec<RetainedBuild>> {
+  let entries = match dir.read_dir().and_then(|entries| {
+    access(dir, AccessFlags::X_OK)?;
+    Ok(entries)
+  }) {
     Ok(entries) => entries,
     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+      warn!(
+        ?dir,
+        "Cannot read or search build directory root; skipping build cleanup"
+      );
+      return Ok(Vec::new());
+    },
     Err(err) => {
       return Err(report!(err).context("Reading retained build directories"));
     },
   };
+  let root = match dir.symlink_metadata() {
+    Ok(root) => root,
+    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(err) => {
+      return Err(report!(err).context("Reading build root metadata"));
+    },
+  };
+  if !root.is_dir() || root.uid() != 0 || root.mode() & 0o022 != 0 {
+    warn!(
+      ?dir,
+      "Untrusted build directory root; skipping build cleanup"
+    );
+    return Ok(Vec::new());
+  }
   let now = SystemTime::now();
   let mut paths = Vec::new();
   for entry in entries {
     let entry = entry.context("Reading build directory entry")?;
-    let name = entry.file_name();
-    let matches = if *variant == NixVariant::Lix {
-      name
-        .to_str()
-        .is_some_and(|name| LIX_BUILD_DIR_REGEX.is_match(name))
-    } else {
-      name.as_encoded_bytes().starts_with(b"nix-")
-    };
-    if !matches {
-      continue;
-    }
     let path = entry.path();
-    let metadata = match path.symlink_metadata() {
-      Ok(metadata) => metadata,
-      Err(err) if err.kind() == ErrorKind::NotFound => continue,
-      Err(err) => {
-        return Err(report!(err).context(format_args!(
-          "Reading build directory metadata for {}",
-          path.display()
-        )));
-      },
-    };
-    // Active builds are private (Lix may allow group traversal). Retention
-    // changes the outer directory to 0755 after the build has stopped.
-    if !metadata.is_dir()
-      || metadata.mode() & 0o7777 != 0o755
-      || (!uid.is_root() && metadata.uid() != uid.as_raw())
-    {
-      debug!(?path, "Not a retained build owned by this user, skipping");
+    let Some(metadata) = retained_build_metadata(&path, variant)
+      .with_context(|| format!("Checking retention of {}", path.display()))?
+    else {
       continue;
-    }
+    };
     let tbr = match now.duration_since(
       metadata
         .modified()
@@ -916,18 +914,98 @@ fn cleanable_build_dirs(
       Ok(age) => age > keep_since,
     };
     debug!(?path, tbr, "Tagged retained build directory");
-    paths.push((path, tbr));
+    paths.push(RetainedBuild {
+      path,
+      metadata,
+      tbr,
+    });
   }
   Ok(paths)
 }
 
-fn remove_build_dir_nofail(path: &Path) {
-  info!("Removing {}", path.to_string_lossy());
-  if let Err(err) = std::fs::remove_dir_all(path)
-    && err.kind() != ErrorKind::NotFound
-  {
-    warn!(?path, ?err, "Failed to remove build directory");
+fn retained_work_dir(variant: &NixVariant, name: &str) -> Option<&'static str> {
+  match variant {
+    NixVariant::Lix
+      if cfg!(target_os = "linux") && LIX_BUILD_DIR_REGEX.is_match(name) =>
+    {
+      Some("b")
+    },
+    NixVariant::Nix | NixVariant::Determinate
+      if NIX_BUILD_DIR_REGEX.is_match(name) =>
+    {
+      Some("build")
+    },
+    _ => None,
   }
+}
+
+fn retained_build_metadata(
+  path: &Path,
+  variant: &NixVariant,
+) -> io::Result<Option<Metadata>> {
+  let Some(work_dir) = path
+    .file_name()
+    .and_then(OsStr::to_str)
+    .and_then(|name| retained_work_dir(variant, name))
+  else {
+    return Ok(None);
+  };
+  let check = || -> io::Result<_> {
+    let wrapper = path.symlink_metadata()?;
+    if !wrapper.is_dir() {
+      return Ok(None);
+    }
+    let work = path.join(work_dir).symlink_metadata()?;
+    Ok(
+      (work.is_dir()
+        && is_retained_wrapper(wrapper.mode(), wrapper.uid(), work.uid()))
+      .then_some(wrapper),
+    )
+  };
+  match check() {
+    Err(err)
+      if matches!(
+        err.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied
+      ) =>
+    {
+      Ok(None)
+    },
+    result => result,
+  }
+}
+
+const fn is_retained_wrapper(
+  mode: u32,
+  wrapper_owner: u32,
+  work_owner: u32,
+) -> bool {
+  // The builder runs under a dedicated UID and cannot chmod the wrapper.
+  // Nix and Lix set the wrapper to 0755 when retaining a finished build.
+  wrapper_owner == 0 && work_owner != 0 && mode & 0o7777 == 0o755
+}
+
+fn remove_build_dir_nofail(build: &RetainedBuild, variant: &NixVariant) {
+  let path = &build.path;
+  let removal = match retained_build_metadata(path, variant) {
+    Ok(Some(current))
+      if current.dev() == build.metadata.dev()
+        && current.ino() == build.metadata.ino() =>
+    {
+      info!("Removing {}", path.display());
+      std::fs::remove_dir_all(path)
+    },
+    Ok(_) => return,
+    Err(err) => Err(err),
+  };
+  let Err(err) = removal else {
+    return;
+  };
+  if err.kind() == ErrorKind::NotFound {
+    return;
+  }
+
+  warn!(?path, "Build removal failed: {err}");
 }
 
 fn remove_path_nofail(path: &Path) {
@@ -945,113 +1023,85 @@ mod tests {
   use super::*;
 
   #[test]
-  fn build_cleanup_selects_only_old_retained_directories() {
+  fn build_cleanup_skips_unreadable_root() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    for (name, mode, old) in [
-      ("nix-retained", 0o755, true),
-      ("nix-active", 0o700, true),
-      ("nix-recent", 0o755, false),
-      ("nix-future", 0o755, false),
-      ("unrelated", 0o755, true),
-    ] {
-      let path = dir.path().join(name);
-      fs::create_dir(&path).expect("build directory");
-      fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-        .expect("permissions");
-      if old {
-        fs::File::open(&path)
-          .expect("open directory")
-          .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
-          .expect("set build age");
-      }
+    let uid = Uid::effective();
+    if uid.is_root() {
+      return;
     }
-    fs::File::open(dir.path().join("nix-future"))
-      .expect("open future build")
-      .set_times(
-        fs::FileTimes::new()
-          .set_modified(SystemTime::now() + Duration::from_secs(86400)),
-      )
-      .expect("set future build age");
-    let outside = tempfile::tempdir().expect("outside directory");
-    symlink(outside.path(), dir.path().join("nix-symlink")).expect("symlink");
-    fs::write(dir.path().join("nix-file"), "keep").expect("regular file");
-
-    let uid = nix::unistd::Uid::effective();
-    let selected = cleanable_build_dirs(
-      dir.path(),
-      Duration::from_secs(3600),
-      uid,
-      &NixVariant::Nix,
-    )
-    .expect("select retained builds");
-    let selected: HashMap<_, _> = selected.into_iter().collect();
-    assert_eq!(
-      selected,
-      HashMap::from([
-        (dir.path().join("nix-retained"), true),
-        (dir.path().join("nix-recent"), false),
-        (dir.path().join("nix-future"), false),
-      ])
-    );
-    let other_uid = nix::unistd::Uid::from_raw(uid.as_raw() + 1);
-    assert!(
-      cleanable_build_dirs(
-        dir.path(),
-        Duration::ZERO,
-        other_uid,
-        &NixVariant::Nix
-      )
-      .expect("select another user's builds")
-      .is_empty()
-    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(dir.path().join("nix-retained")).expect("create build");
+    for mode in [0o000, 0o400] {
+      fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode))
+        .expect("make build root inaccessible");
+      let result =
+        cleanable_build_dirs(dir.path(), Duration::ZERO, &NixVariant::Nix);
+      fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+        .expect("restore permissions for tempdir cleanup");
+      assert_eq!(result.expect("skip inaccessible root").len(), 0);
+    }
   }
 
   #[test]
-  fn lix_build_cleanup_recognizes_retained_builds_without_selecting_active_builds()
-   {
+  fn wrapper_ownership_and_mode() {
+    const ROOT_UID: u32 = 0;
+    const BUILD_USER_UID: u32 = 1000;
+
+    for (wrapper_mode, wrapper_uid, work_dir_uid, expected_retained) in [
+      (0o755, ROOT_UID, BUILD_USER_UID, true),
+      (0o700, ROOT_UID, BUILD_USER_UID, false),
+      (0o710, ROOT_UID, BUILD_USER_UID, false),
+      (0o775, ROOT_UID, BUILD_USER_UID, false),
+      (0o755, BUILD_USER_UID, BUILD_USER_UID, false),
+      (0o755, ROOT_UID, ROOT_UID, false),
+    ] {
+      assert_eq!(
+        is_retained_wrapper(wrapper_mode, wrapper_uid, work_dir_uid),
+        expected_retained,
+        "{wrapper_mode:o}: wrapper UID {wrapper_uid}, work UID {work_dir_uid}"
+      );
+    }
+  }
+
+  #[test]
+  fn retained_build_names() {
+    let nix_wrapper = "nix-123-456";
+    let lix_wrapper = "4cx1nsg3qab3jxck5wllqyrdvl";
+    let legacy_lix_build = "nix-build-example-0";
+    assert_eq!(
+      retained_work_dir(&NixVariant::Nix, nix_wrapper),
+      Some("build")
+    );
+    assert_eq!(retained_work_dir(&NixVariant::Nix, legacy_lix_build), None);
+    assert_eq!(
+      retained_work_dir(&NixVariant::Lix, lix_wrapper),
+      cfg!(target_os = "linux").then_some("b")
+    );
+    assert_eq!(retained_work_dir(&NixVariant::Lix, legacy_lix_build), None);
+  }
+
+  #[test]
+  fn unretained_build_is_kept() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let retained = "4cx1nsg3qab3jxck5wllqyrdvl";
-    let legacy = "nix-build-failing-example-0";
-    for (name, mode) in [
-      (retained, 0o755),
-      (legacy, 0o755),
-      ("5cx1nsg3qab3jxck5wllqyrdvl", 0o710),
-      ("6cx1nsg3qab3jxck5wllqyrdve", 0o755),
-      ("nix-retained", 0o755),
-    ] {
-      let path = dir.path().join(name);
-      fs::create_dir(&path).expect("build directory");
-      fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-        .expect("permissions");
-      fs::File::open(path)
-        .expect("open directory")
-        .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
-        .expect("set build age");
-    }
-    symlink(
-      dir.path().join(retained),
-      dir.path().join("7cx1nsg3qab3jxck5wllqyrdvl"),
-    )
-    .expect("symlink");
-
-    let selected = cleanable_build_dirs(
-      dir.path(),
-      Duration::from_secs(3600),
-      Uid::effective(),
-      &NixVariant::Lix,
-    )
-    .expect("select retained Lix builds");
-    assert_eq!(
-      HashMap::from_iter(selected),
-      HashMap::from([
-        (dir.path().join(retained), true),
-        (dir.path().join(legacy), true),
-      ])
+    let build_root = tempfile::tempdir().expect("tempdir");
+    let wrapper_path = build_root.path().join("nix-123-456");
+    let work_dir = wrapper_path.join("build");
+    fs::create_dir_all(&work_dir).expect("create build layout");
+    fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))
+      .expect("make wrapper public");
+    let planned_metadata =
+      wrapper_path.symlink_metadata().expect("identify candidate");
+    remove_build_dir_nofail(
+      &RetainedBuild {
+        path:     wrapper_path,
+        metadata: planned_metadata,
+        tbr:      true,
+      },
+      &NixVariant::Nix,
     );
+    assert!(work_dir.is_dir());
   }
 
   #[test]

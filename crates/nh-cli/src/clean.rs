@@ -65,7 +65,7 @@ pub struct CleanArgs {
   #[pound(long = "no-gcroots", alias = "nogcroots")]
   pub no_gcroots: bool,
 
-  /// Don't clean retained build directories
+  /// Skip cleanup of verified retained build directories (root only)
   #[pound(long)]
   pub no_builds: bool,
 
