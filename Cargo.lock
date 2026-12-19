@@ -1515,27 +1515,27 @@ dependencies = [
 
 [[package]]
 name = "pound"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31904757f773044425cafb499e2491363863fa2c65c0843c0e955e002a8f9412"
+checksum = "5e4e8d595902bbb5b30a7acd0c045b9b4fea61dae328e1357fbb983a1413128d"
 dependencies = [
  "pound-derive",
 ]
 
 [[package]]
 name = "pound-derive"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6baae69fb70288539d8731b1c028179afc469e43b1087abca598038d2e72a1"
+checksum = "56a6c25019e7e4af215115fb3901c3633297d6f97449791a8538663552b3bad9"
 dependencies = [
  "pound-derive-impl",
 ]
 
 [[package]]
 name = "pound-derive-impl"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f4399a19fcf1187576b5d816adbea4b05c6953024bcacc757b54a25f3481584"
+checksum = "2b01491891205884b864971b4f14bfcc93d411441cc94630e97a3eaa22748407"
 dependencies = [
  "proc-macro2",
  "quote",
