@@ -20,7 +20,10 @@ mkShell {
     just
 
     # Markdown formatting
-    deno
+    rumdl
+
+    # YAML formatting
+    biome
   ];
 
   buildInputs = [

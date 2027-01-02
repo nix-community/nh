@@ -82,10 +82,10 @@ enforced by `rustfmt` and `clippy`:
 
 ```bash
 # Check for common issues
-$ just check
+just check
 
 # Fix issues that can be fixed automatically
-$ just fix
+just fix
 ```
 
 The `fix` task will run:
@@ -112,13 +112,13 @@ the default Nix devshell.
 
 ```bash
 # Run all tests
-$ cargo nextest run
+cargo nextest run
 
 # Or with plain cargo
-$ cargo test
+cargo test
 
 # Or with Just
-$ just test
+just test
 ```
 
 ### Platform-Specific Testing
